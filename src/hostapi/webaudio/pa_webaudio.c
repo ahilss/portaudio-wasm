@@ -44,6 +44,8 @@
 
 
 #include <stdbool.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h> /* strlen() */
@@ -355,12 +357,15 @@ typedef struct PaWebAudioStream
     PaUtilCpuLoadMeasurer cpuLoadMeasurer;
     PaUtilBufferProcessor bufferProcessor;
 
-    bool isActive;
+    atomic_int state;
+    int callbackResult;
     bool enableInput;
     bool enableOutput;
 }
 PaWebAudioStream;
 
+enum { streamStopped, streamActive, streamFinished };
+static pthread_mutex_t streamMutex = PTHREAD_MUTEX_INITIALIZER;
 static PaWebAudioStream* g_web_audio_stream = NULL;
 
 /* see pa_hostapi.h for a list of validity guarantees made about OpenStream parameters */
@@ -511,10 +516,12 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi,
             (PaTime)PaUtil_GetBufferProcessorOutputLatencyFrames(&stream->bufferProcessor) / sampleRate; /* outputLatency is specified in _seconds_ */
     stream->streamRepresentation.streamInfo.sampleRate = sampleRate;
 
-    stream->isActive = 0;
+    atomic_init(&stream->state, streamStopped);
 
     *s = (PaStream*)stream;
+    pthread_mutex_lock(&streamMutex);
     g_web_audio_stream = stream;
+    pthread_mutex_unlock(&streamMutex);
 
     return result;
 
@@ -544,7 +551,6 @@ void WebAudioCallback( float *inputBuffer, float *outputBuffer,
 {
     PaTime now = emscripten_get_now() / 1000.0;
     PaStreamCallbackTimeInfo timeInfo = {now,now,now}; /* IMPLEMENT ME */
-    int callbackResult;
     unsigned long framesProcessed;
 
     PaUtil_BeginCpuLoadMeasurement( &stream->cpuLoadMeasurer );
@@ -583,48 +589,47 @@ void WebAudioCallback( float *inputBuffer, float *outputBuffer,
       }
     }
 
-    callbackResult = paContinue;
-    framesProcessed = PaUtil_EndBufferProcessing( &stream->bufferProcessor, &callbackResult );
-
-    PaUtil_EndCpuLoadMeasurement( &stream->cpuLoadMeasurer, framesProcessed );
+    framesProcessed = PaUtil_EndBufferProcessing(&stream->bufferProcessor,
+                                                 &stream->callbackResult);
+    PaUtil_EndCpuLoadMeasurement(&stream->cpuLoadMeasurer, framesProcessed);
 
     // The worklet uses the same buffer for input and output.
     if (stream->bufferProcessor.outputChannelCount == 0)
         memset(outputBuffer, 0, RENDER_BUFFER_SIZE);
-
-    if( callbackResult == paContinue )
-    {
-        /* nothing special to do */
-    }
-    else if( callbackResult == paAbort )
-    {
-        /* IMPLEMENT ME - finish playback immediately  */
-
-        /* once finished, call the finished callback */
-        if( stream->streamRepresentation.streamFinishedCallback != 0 )
-            stream->streamRepresentation.streamFinishedCallback( stream->streamRepresentation.userData );
-    }
-    else
-    {
-        /* User callback has asked us to stop with paComplete or other non-zero value */
-
-        /* IMPLEMENT ME - finish playback once currently queued audio has completed  */
-
-        /* once finished, call the finished callback */
-        if( stream->streamRepresentation.streamFinishedCallback != 0 )
-            stream->streamRepresentation.streamFinishedCallback( stream->streamRepresentation.userData );
-    }
 }
 
 int EMSCRIPTEN_KEEPALIVE AudioCallback() {
-    if (g_web_audio_stream && g_web_audio_stream->isActive)
+    bool rendered = false;
+
+    if (pthread_mutex_trylock(&streamMutex) == 0)
     {
-        WebAudioCallback(g_sample_buffer, g_sample_buffer, g_web_audio_stream);
+        PaWebAudioStream *stream = g_web_audio_stream;
+
+        if (stream && atomic_load(&stream->state) == streamActive)
+        {
+            /* The previous render quantum has reached Web Audio. */
+            if (stream->callbackResult == paAbort ||
+                (stream->callbackResult == paComplete &&
+                 PaUtil_IsBufferProcessorOutputEmpty(&stream->bufferProcessor)))
+            {
+                atomic_store(&stream->state, streamFinished);
+
+                if (stream->streamRepresentation.streamFinishedCallback)
+                    stream->streamRepresentation.streamFinishedCallback(
+                        stream->streamRepresentation.userData);
+            }
+            else
+            {
+                WebAudioCallback(g_sample_buffer, g_sample_buffer, stream);
+                rendered = true;
+            }
+        }
+
+        pthread_mutex_unlock(&streamMutex);
     }
-    else
-    {
+
+    if (!rendered)
         memset(g_sample_buffer, 0, RENDER_BUFFER_SIZE);
-    }
 
     return RENDER_FRAMES;
 }
@@ -638,7 +643,10 @@ static PaError CloseStream( PaStream* s )
     PaError result = paNoError;
     PaWebAudioStream *stream = (PaWebAudioStream*)s;
 
-    g_web_audio_stream = NULL;
+    pthread_mutex_lock(&streamMutex);
+    if (g_web_audio_stream == stream)
+        g_web_audio_stream = NULL;
+    pthread_mutex_unlock(&streamMutex);
 
     PaUtil_TerminateBufferProcessor( &stream->bufferProcessor );
     PaUtil_TerminateStreamRepresentation( &stream->streamRepresentation );
@@ -660,9 +668,11 @@ static PaError StartStream( PaStream *s )
     PaError result = paNoError;
     PaWebAudioStream *stream = (PaWebAudioStream*)s;
 
-    PaUtil_ResetBufferProcessor( &stream->bufferProcessor );
-
-    stream->isActive = 1;
+    pthread_mutex_lock(&streamMutex);
+    PaUtil_ResetBufferProcessor(&stream->bufferProcessor);
+    stream->callbackResult = paContinue;
+    atomic_store(&stream->state, streamActive);
+    pthread_mutex_unlock(&streamMutex);
 
     return result;
 }
@@ -670,25 +680,17 @@ static PaError StartStream( PaStream *s )
 
 static PaError StopStream( PaStream *s )
 {
-    PaError result = paNoError;
     PaWebAudioStream *stream = (PaWebAudioStream*)s;
 
-    stream->isActive = 0;
-
-    return result;
+    pthread_mutex_lock(&streamMutex);
+    atomic_store(&stream->state, streamStopped);
+    pthread_mutex_unlock(&streamMutex);
+    return paNoError;
 }
-
 
 static PaError AbortStream( PaStream *s )
 {
-    PaError result = paNoError;
-    PaWebAudioStream *stream = (PaWebAudioStream*)s;
-
-    /* suppress unused variable warnings */
-
-    stream->isActive = 0;
-
-    return result;
+    return StopStream(s);
 }
 
 
@@ -696,7 +698,7 @@ static PaError IsStreamStopped( PaStream *s )
 {
     PaWebAudioStream *stream = (PaWebAudioStream*)s;
 
-    return !stream->isActive;
+    return atomic_load(&stream->state) == streamStopped;
 }
 
 
@@ -704,7 +706,7 @@ static PaError IsStreamActive( PaStream *s )
 {
     PaWebAudioStream *stream = (PaWebAudioStream*)s;
 
-    return stream->isActive;
+    return atomic_load(&stream->state) == streamActive;
 }
 
 
