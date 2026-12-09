@@ -381,7 +381,7 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi,
     unsigned long framesPerHostBuffer = RENDER_FRAMES;
     int inputChannelCount, outputChannelCount;
     PaSampleFormat inputSampleFormat, outputSampleFormat;
-    PaSampleFormat hostInputSampleFormat, hostOutputSampleFormat;
+    const PaSampleFormat hostSampleFormat = paFloat32 | paNonInterleaved;
 
 
     if( inputParameters )
@@ -402,15 +402,11 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi,
         /* validate inputStreamInfo */
         if( inputParameters->hostApiSpecificStreamInfo )
             return paIncompatibleHostApiSpecificStreamInfo; /* this implementation doesn't use custom stream info */
-
-        /* IMPLEMENT ME - establish which  host formats are available */
-        hostInputSampleFormat =
-            PaUtil_SelectClosestAvailableFormat( paFloat32 /* native formats */, inputSampleFormat );
     }
     else
     {
         inputChannelCount = 0;
-        inputSampleFormat = hostInputSampleFormat = paFloat32; /* Suppress 'uninitialised var' warnings. */
+        inputSampleFormat = paFloat32; /* Suppress 'uninitialised var' warnings. */
     }
 
     if( outputParameters )
@@ -431,14 +427,11 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi,
         /* validate outputStreamInfo */
         if( outputParameters->hostApiSpecificStreamInfo )
             return paIncompatibleHostApiSpecificStreamInfo; /* this implementation doesn't use custom stream info */
-
-        hostOutputSampleFormat =
-            PaUtil_SelectClosestAvailableFormat( paFloat32 /* native formats */, outputSampleFormat );
     }
     else
     {
         outputChannelCount = 0;
-        outputSampleFormat = hostOutputSampleFormat = paFloat32; /* Suppress 'uninitialized var' warnings. */
+        outputSampleFormat = paFloat32; /* Suppress 'uninitialized var' warnings. */
     }
 
     EM_ASM({
@@ -500,8 +493,8 @@ static PaError OpenStream( struct PaUtilHostApiRepresentation *hostApi,
         paUtilFixedHostBufferSize below. */
 
     result =  PaUtil_InitializeBufferProcessor( &stream->bufferProcessor,
-              inputChannelCount, inputSampleFormat, hostInputSampleFormat,
-              outputChannelCount, outputSampleFormat, hostOutputSampleFormat,
+              inputChannelCount, inputSampleFormat, hostSampleFormat,
+              outputChannelCount, outputSampleFormat, hostSampleFormat,
               sampleRate, streamFlags, framesPerBuffer,
               framesPerHostBuffer, paUtilFixedHostBufferSize,
               streamCallback, userData );
@@ -546,7 +539,8 @@ float* EMSCRIPTEN_KEEPALIVE GetSampleBuffer() {
     occur in a host implementation.
 
 */
-void WebAudioCallback( void *inputBuffer, void *outputBuffer, PaWebAudioStream *stream )
+void WebAudioCallback( float *inputBuffer, float *outputBuffer,
+                       PaWebAudioStream *stream )
 {
     PaTime now = emscripten_get_now() / 1000.0;
     PaStreamCallbackTimeInfo timeInfo = {now,now,now}; /* IMPLEMENT ME */
@@ -568,29 +562,35 @@ void WebAudioCallback( void *inputBuffer, void *outputBuffer, PaWebAudioStream *
     if (stream->bufferProcessor.inputChannelCount > 0)
     {
       PaUtil_SetInputFrameCount( &stream->bufferProcessor, frames );
-      PaUtil_SetNonInterleavedInputChannel( &stream->bufferProcessor,
-              0,
-              inputBuffer);
-      PaUtil_SetNonInterleavedInputChannel( &stream->bufferProcessor,
-              1,
-              inputBuffer + RENDER_CHANNEL_SIZE);
+      for (unsigned int channel = 0;
+           channel < stream->bufferProcessor.inputChannelCount; ++channel)
+      {
+          PaUtil_SetNonInterleavedInputChannel(
+              &stream->bufferProcessor, channel,
+              inputBuffer + channel * RENDER_FRAMES);
+      }
     }
 
     if (stream->bufferProcessor.outputChannelCount > 0)
     {
       PaUtil_SetOutputFrameCount( &stream->bufferProcessor, frames );
-      PaUtil_SetNonInterleavedOutputChannel( &stream->bufferProcessor,
-              0,
-              outputBuffer);
-      PaUtil_SetNonInterleavedOutputChannel( &stream->bufferProcessor,
-              1,
-              outputBuffer + RENDER_CHANNEL_SIZE);
+      for (unsigned int channel = 0;
+           channel < stream->bufferProcessor.outputChannelCount; ++channel)
+      {
+          PaUtil_SetNonInterleavedOutputChannel(
+              &stream->bufferProcessor, channel,
+              outputBuffer + channel * RENDER_FRAMES);
+      }
     }
 
     callbackResult = paContinue;
     framesProcessed = PaUtil_EndBufferProcessing( &stream->bufferProcessor, &callbackResult );
 
     PaUtil_EndCpuLoadMeasurement( &stream->cpuLoadMeasurer, framesProcessed );
+
+    // The worklet uses the same buffer for input and output.
+    if (stream->bufferProcessor.outputChannelCount == 0)
+        memset(outputBuffer, 0, RENDER_BUFFER_SIZE);
 
     if( callbackResult == paContinue )
     {
